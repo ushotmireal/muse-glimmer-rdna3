@@ -1,0 +1,337 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 79ca8d5..5026317 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1687,6 +1687,64 @@ public:
+ // DFlash2: walks the lattice of the selector over the top-k candidates of the block
+ struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+     int32_t selector_top_k = 0;
++    // Opt-in, single stream only. Learn verification cost independently of acceptance.
++    // An accepted block is censored: its length gives no evidence that the next
++    // candidate would have failed. Use a short conditional tail for wider options.
++    struct ad_state {
++        int mode=2, n=0, changes=0, trial=0;
++        int sum[3]={}, full=0, visits[3]={};
++        double cost[3]={31500.,35200.,39000.};
++        double samples[64]={};
++        int used=0;
++        int64_t start=0;
++        bool active=false;
++    };
++    ad_state ad;
++    bool ad_enabled=false, ad_trace=false;
++    int ad_period=16;
++    static int span(int i){return (4<<i)-1;}
++    void accept(llama_seq_id sid, uint16_t accepted, bool other) override {
++        if(other || !ad_enabled || sid!=0 || !ad.active) return;
++        ad.active=false;
++        const int idx=ad.mode, w=span(idx);
++        const double dt=double(ggml_time_us()-ad.start);
++        // Ignore the first graph construction and use the median rather than
++        // allowing an isolated allocator or sync stall to distort the next window.
++        if(ad.visits[idx]++ && ad.n && dt>1000. && dt<250000.) ad.samples[ad.used++]=dt;
++        const int a=std::min<int>(w,accepted);
++        ad.full+=a==w;
++        ++ad.trial;
++        for(int i=0;i<3;i++)ad.sum[i]+=std::min(a,span(i));
++        if(ad_trace) LOG_INF("AD round=%d width=%d accepted=%d us=%.0f\n",ad.trial,w,a,dt);
++        if(++ad.n<ad_period)return;
++        if(ad.used>=3){
++            std::sort(ad.samples,ad.samples+ad.used);
++            const double med=.5*(ad.samples[(ad.used-1)/2]+ad.samples[ad.used/2]);
++            ad.cost[idx]=.25*ad.cost[idx]+.75*med;
++        }
++        ad.used=0;
++        double scores[3]={};
++        const double tail=idx==0?.67:.76;
++        for(int i=0;i<3;i++) {
++            double extra=0.,p=tail;
++            for(int j=w;j<span(i);++j){extra+=p; p*=tail;}
++            scores[i]=(ad.n+ad.sum[i]+ad.full*extra)/ad.cost[i];
++        }
++        int best=idx;
++        for(int i=0;i<3;i++)if(scores[i]>scores[best])best=i;
++        // Stay on the same graph unless the estimated gain justifies a switch.
++        // A one-step trim has less headroom to amortize two graph changes.
++        const double margin=best>idx ? 1.085 : (best==1 ? 1.075 : 1.05);
++        if(scores[best]>scores[idx]*margin && (best<=idx || ad.full*6>=ad.n)){
++            ++ad.changes;
++            ad.mode=best;
++        }
++        if(ad_trace) LOG_INF("AD decision after=%d width=%d next=%d changes=%d costs=%.0f,%.0f,%.0f\n",ad.trial,w,span(ad.mode),ad.changes,ad.cost[0],ad.cost[1],ad.cost[2]);
++        ad.n=0;ad.full=0;
++        for(int & v:ad.sum)v=0;
++    }
++
++
+ 
+     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
+     std::vector<std::mt19937> dflash2_rng;
+@@ -1696,6 +1754,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
++        const auto * opt=std::getenv("MUSE_ADAPT");
++        ad_enabled=opt && std::atoi(opt)==1 && n_seq==1 && block_size==16 &&
++            this->params.n_max==15 && this->params.n_min<=3 &&
++            this->params.p_min==0.f && !this->params.probabilistic;
++        ad_trace=std::getenv("AD_TRACE")!=nullptr;
++        if(const auto * t=std::getenv("AD_PERIOD")) ad_period=std::max(4,std::min(64,std::atoi(t)));
++        if(ad_enabled) LOG_INF("AD 3/7/15 active period=%d\n",ad_period);
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
+ 
+@@ -1712,6 +1777,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            if(ad_enabled) ad=ad_state{};
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -1737,7 +1803,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
++            const int32_t n_draft=ad_enabled ? span(ad.mode) : params.n_max;
++            if(ad_enabled) {
++                ad.start=ggml_time_us();
++                ad.active=dp.n_max<=0 || dp.n_max>=n_draft;
++            }
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index b972cf0..5af3834 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1395,14 +1395,77 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+     }
+ }
+ 
+-// 16-lane rows x 16 tokens. RDNA3 wave32, packed Q4_K x Q8_1.
++#if defined(AMD_WMMA_AVAILABLE)
++template <int N, ggml_type type=GGML_TYPE_Q4_K>
++static __device__ __forceinline__ void muse_q4_dot(const char * x, const int4 * y, float (&sum)[8]) {
++    constexpr bool half=N<=8;
++    using block_t = std::conditional_t<type == GGML_TYPE_Q4_K, block_q4_K, block_q5_K>;
++    const block_t * bx = (const block_t *) __builtin_assume_aligned(x, 16);
++
++    const int4  hdr       = *(const int4 *) bx; // dm and the 12 scale bytes
++    const int   scales[3] = {hdr.y, hdr.z, hdr.w};
++    const int   sc[2]     = {unpack_scales_q45_K(scales, 0), unpack_scales_q45_K(scales, 1)};
++    const int   mn[2]     = {unpack_scales_q45_K(scales, 2), unpack_scales_q45_K(scales, 3)};
++    const float2 dm       = __half22float2(bx->dm);
++
++    [[maybe_unused]] int qh[8]; // Q5_K: bit s holds the high bit of sub-block s
++    if constexpr (type == GGML_TYPE_Q5_K) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            qh[i] = get_int_b4(bx->qh, i);
++        }
++    }
++
++    float sum_d[8] = {0.0f};
++    float sum_m[8] = {0.0f};
++    const int i0 = (4 - MMQ_FEW_WMMA_NE)*(threadIdx.x / 16);
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        int qs[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            qs[i] = get_int_b4(bx->qs + 32*j, i);
++        }
++#pragma unroll
++        for (int s = 2*j; s < 2*j + 2; ++s) {
++            int b[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) {
++                b[i] = (qs[i] >> (4*(s % 2))) & 0x0F0F0F0F;
++                if constexpr (type == GGML_TYPE_Q5_K) {
++                    b[i] |= ((qh[i] >> s) & 0x01010101) << 4;
++                }
++            }
++            const int   ls = (sc[s/4] >> (8*(s % 4))) & 0xFF;
++            const float m  = (mn[s/4] >> (8*(s % 4))) & 0xFF;
++
++            const mmq_few_wmma_y yf = mmq_few_wmma_load_y<half>(y, s);
++            mmq_few_tile_c C;
++            mmq_few_wmma(C, yf.qs[0], b + i0 + 0);
++            mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
++#pragma unroll
++            for (int v = 0; v < N/2; ++v) {
++                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
++                sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
++            }
++        }
++    }
++#pragma unroll
++    for (int v = 0; v < N/2; ++v) {
++        sum[v] += dm.x*sum_d[v] - dm.y*sum_m[v];
++    }
++}
++
++#endif
++// 16 rows x 4, 8 or 16 tokens. RDNA3 wave32, packed Q4_K x Q8_1.
+ // W waves divide the K dimension. Ordered mode reconstructs the four original
+ // partial sums in sequence, so the WMMA and FP32 accumulation order are retained.
+-template<int W,bool Ordered>
++template<int N,int W,bool Ordered>
+ __launch_bounds__(W*32,1)
+-static __global__ void muse16(const char * __restrict__ x,const int4 * __restrict__ y,
++static __global__ void muse_verify(const char * __restrict__ x,const int4 * __restrict__ y,
+         float * __restrict__ dst,int units,int row_stride,int col_stride) {
+ #if defined(AMD_WMMA_AVAILABLE)
++    constexpr int V=N/2;
+     const int wave = threadIdx.y;
+     const int lane = threadIdx.x;
+     const int row = 16*blockIdx.x+(lane&15);
+@@ -1413,50 +1476,50 @@ static __global__ void muse16(const char * __restrict__ x,const int4 * __restric
+         // First K block per wave in registers, remaining blocks in LDS.
+         for(int u=wave;u<units;u+=W) {
+             float part[8]={};
+-            mmq_few_wmma_vec_dot_q45_K<GGML_TYPE_Q4_K,false>(xr+u*sizeof(block_q4_K),y+u*MMQ_FEW_WMMA_Q8_1_INT4,part);
++            muse_q4_dot<N>(xr+u*sizeof(block_q4_K),y+u*MMQ_FEW_WMMA_Q8_1_INT4,part);
+             #pragma unroll
+-            for(int v=0;v<8;v++) {
+-                if(u<4) sums[v]=part[v]; else tile16[((u-4)*8+v)*32+lane]=part[v];
++            for(int v=0;v<V;v++) {
++                if(u<4) sums[v]=part[v]; else tile16[((u-4)*V+v)*32+lane]=part[v];
+             }
+         }
+         __syncthreads();
+         if(wave<4){
+             for(int u=wave+4;u<units;u+=4){
+                 #pragma unroll
+-                for(int v=0;v<8;v++) sums[v]+=tile16[((u-4)*8+v)*32+lane];
++                for(int v=0;v<V;v++) sums[v]+=tile16[((u-4)*V+v)*32+lane];
+             }
+         }
+         __syncthreads();
+     } else {
+         for(int u=wave;u<units;u+=W){
+-            mmq_few_wmma_vec_dot_q45_K<GGML_TYPE_Q4_K,false>(xr+u*sizeof(block_q4_K),y+u*MMQ_FEW_WMMA_Q8_1_INT4,sums);
++            muse_q4_dot<N>(xr+u*sizeof(block_q4_K),y+u*MMQ_FEW_WMMA_Q8_1_INT4,sums);
+         }
+     }
+     constexpr int groups=Ordered ? 4 : W;
+     if (wave>0 && wave<groups) {
+         #pragma unroll
+-        for(int v=0;v<8;v++) tile16[((wave-1)*8+v)*32+lane]=sums[v];
++        for(int v=0;v<V;v++) tile16[((wave-1)*V+v)*32+lane]=sums[v];
+     }
+     __syncthreads();
+     if(wave!=0) return;
+     #pragma unroll
+     for(int w=0;w<groups-1;w++){
+         #pragma unroll
+-        for(int v=0;v<8;v++) sums[v]+=tile16[(w*8+v)*32+lane];
++        for(int v=0;v<V;v++) sums[v]+=tile16[(w*V+v)*32+lane];
+     }
+     #pragma unroll
+-    for(int v=0;v<8;v++) dst[mmq_few_tile_c::get_i(v)*col_stride+16*blockIdx.x+mmq_few_tile_c::get_j(0)]=sums[v];
++    for(int v=0;v<V;v++) dst[mmq_few_tile_c::get_i(v)*col_stride+16*blockIdx.x+mmq_few_tile_c::get_j(0)]=sums[v];
+ #else
+     GGML_UNUSED_VARS(x,y,dst,units,row_stride,col_stride);
+     NO_DEVICE_CODE;
+ #endif
+ }
+-template<int W,bool Ordered>
+-static void launch_muse16(const ggml_tensor * src0,const int4 * y,ggml_tensor * dst,cudaStream_t stream){
++template<int N,int W,bool Ordered>
++static void launch_muse_verify(const ggml_tensor * src0,const int4 * y,ggml_tensor * dst,cudaStream_t stream){
+     const int units=src0->ne[0]/256;
+-    const int shm=(Ordered?std::max(3,units-4):W-1)*1024;
++    const int shm=(Ordered?std::max(3,units-4):W-1)*N*64;
+     const ggml_cuda_kernel_launch_params p(dim3(src0->ne[1]/16),dim3(32,W),shm,stream);
+-    ggml_cuda_kernel_launch(muse16<W,Ordered>,p,(const char*)src0->data,y,(float*)dst->data,units,(int)src0->nb[1],(int)(dst->nb[1]/sizeof(float)));
++    ggml_cuda_kernel_launch(muse_verify<N,W,Ordered>,p,(const char*)src0->data,y,(float*)dst->data,units,(int)src0->nb[1],(int)(dst->nb[1]/sizeof(float)));
+ }
+ 
+ 
+@@ -1467,20 +1530,30 @@ static void launch_mul_mat_q_few_wmma(const ggml_tensor * src0, const ggml_tenso
+ 
+     const int nunits = ne00 / QK_K;
+ 
+-    if constexpr (type==GGML_TYPE_Q4_K && !half) {
+-        if (ne1==16 && ne01%16==0 && ne12==1 && ne13==1 && ne02==1 && ne03==1 &&
++    if constexpr(type==GGML_TYPE_Q4_K) {
++        if ((ne1==4 || ne1==8 || ne1==16) && ne01%16==0 && ne12==1 && ne13==1 && ne02==1 && ne03==1 &&
+             nb01<=INT32_MAX && nb1<=INT32_MAX && nunits>=4 && nunits<=44 &&
+             GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+-            static const int mode=std::getenv("MUSE_W16")?std::atoi(std::getenv("MUSE_W16")):0;
+-            static const int small=std::getenv("MUSE_W16_SMALL")?std::atoi(std::getenv("MUSE_W16_SMALL")):mode;
+-            static const int head=std::getenv("MUSE_W16_HEAD")?std::atoi(std::getenv("MUSE_W16_HEAD")):mode;
+-            switch (ne01>=50000?head:ne01<=2048?small:mode) {
+-                case 4: return launch_muse16<4,false>(src0,src1_q,dst,stream);
+-                case 8: return launch_muse16<8,false>(src0,src1_q,dst,stream);
+-                case 16: return launch_muse16<16,false>(src0,src1_q,dst,stream);
+-                case 108: return launch_muse16<8,true>(src0,src1_q,dst,stream);
+-                case 116: return launch_muse16<16,true>(src0,src1_q,dst,stream);
+-            }
++            static const int w4=std::getenv("AD_W4")?std::atoi(std::getenv("AD_W4")):8;
++            static const int w8=std::getenv("AD_W8")?std::atoi(std::getenv("AD_W8")):8;
++            static const int w16=std::getenv("AD_W16")?std::atoi(std::getenv("AD_W16")):8;
++            auto run=[&](auto width,int w) {
++                constexpr int N=decltype(width)::value;
++                static bool trace = std::getenv("AD_TRACE")!=nullptr;
++                if (trace) {
++                    static thread_local int seen=0;
++                    if (!seen++) GGML_LOG_INFO("AD kernel N=%d W=%d dev=%d\n",N,w,ggml_cuda_get_device());
++                }
++                if(w==4) launch_muse_verify<N,4,false>(src0,src1_q,dst,stream);
++                else if(w==16) launch_muse_verify<N,16,true>(src0,src1_q,dst,stream);
++                else launch_muse_verify<N,8,true>(src0,src1_q,dst,stream);
++            };
++            static const bool shapes = std::getenv("AD_SHAPE")!=nullptr;
++            // Thin attention projections benefit from more waves. The large
++            // 8-column vocabulary head is bandwidth-bound and favors stock WMMA.
++            if(ne1==4 && w4) return run(std::integral_constant<int,4>{},shapes && (ne01<=2048 || ne01==202048) ? 16 : w4);
++            if(ne1==8 && w8 && !(shapes && ne01==202048)) return run(std::integral_constant<int,8>{},shapes && ne01<=2048 ? 16 : w8);
++            if(ne1==16 && w16) return run(std::integral_constant<int,16>{},w16);
+         }
+     }
+     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 0988d94..d4ef898 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -404,11 +404,11 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int64_t    k     = dst->ne[0];
+ #ifdef GGML_USE_HIP
+     static const bool fast=std::getenv("MUSE_DF16")!=nullptr;
+-    if (fast && ncols==202048 && nrows==16 && k==16 && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++    if (fast && ncols==202048 && (nrows==4 || nrows==8 || nrows==16) && k==16 && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+         const int groups=(202048+2047)/2048;
+-        ggml_cuda_pool_alloc<int> tmp(ctx.pool(),16*16*groups);
+-        muse_select16<false><<<dim3(groups,16),256,0,stream>>>(src0_d,nullptr,tmp.get());
+-        muse_select16<true><<<dim3(1,16),256,0,stream>>>(src0_d,tmp.get(),dst_d);
++        ggml_cuda_pool_alloc<int> tmp(ctx.pool(),nrows*16*groups);
++        muse_select16<false><<<dim3(groups,nrows),256,0,stream>>>(src0_d,nullptr,tmp.get());
++        muse_select16<true><<<dim3(1,nrows),256,0,stream>>>(src0_d,tmp.get(),dst_d);
+         CUDA_CHECK(cudaGetLastError());
+         return;
+     }
+diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
+index 5716b94..2528c94 100644
+--- a/src/models/dflash2.cpp
++++ b/src/models/dflash2.cpp
+@@ -81,7 +81,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
+     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
+             coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
+ 
+-    const bool fast = std::getenv("MUSE_DF_GRAPH") && n_blocks==1 && n_tokens==16 && kernel_size==2 && group_size==16;
++    const bool fast = std::getenv("MUSE_DF_GRAPH") && n_blocks==1 && (n_tokens==4 || n_tokens==8 || n_tokens==16) && kernel_size==2 && group_size==16;
+     ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
+     coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
+     coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);
+@@ -140,7 +140,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
+     const int64_t row_used   = top_k + top_k * top_k;
+ 
+     // In the single-sequence graph most candidate slices are already dense.
+-    const bool fast = std::getenv("MUSE_DF_GRAPH") && n_blocks==1 && block_size==16 && top_k==16 && rank==256;
++    const bool fast = std::getenv("MUSE_DF_GRAPH") && n_blocks==1 && (block_size==4 || block_size==8 || block_size==16) && top_k==16 && rank==256;
+     auto dense = [&](ggml_tensor * t){return fast && ggml_is_contiguous(t) ? t : ggml_cont(ctx0,t);};
+     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
+     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);

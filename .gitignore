@@ -1,0 +1,17 @@
+/work/
+/models/
+*.gguf
+*.tokens
+*.ids
+*.jsonl
+*.log
+*.out
+.env*
+__pycache__/
+*.py[cod]
+*.so*
+*.o
+*.pem
+*.key
+*.zip
+id.txt

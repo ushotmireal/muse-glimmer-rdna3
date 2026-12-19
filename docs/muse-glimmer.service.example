@@ -1,0 +1,23 @@
+[Unit]
+Description=Muse-Glimmer 1.5 30B with adaptive DFlash-2 on dual RDNA3
+After=local-fs.target
+RequiresMountsFor=/opt/muse-glimmer-rdna3 /srv/models/muse-glimmer
+StartLimitIntervalSec=300
+StartLimitBurst=4
+
+[Service]
+Type=exec
+User=muse
+SupplementaryGroups=render video
+WorkingDirectory=/opt/muse-glimmer-rdna3
+Environment=MODEL_DIR=/srv/models/muse-glimmer
+Environment=ROCM_PATH=/opt/rocm/core-10.0
+ExecStart=/bin/bash /opt/muse-glimmer-rdna3/serve.sh adaptive
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=65
+LimitMEMLOCK=infinity
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
