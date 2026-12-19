@@ -2,7 +2,7 @@
 
 Run **Muse-Glimmer 1.5 30B INT4** with vision and a 256K context window on Linux. This project patches llama.cpp for two-way tensor parallelism (TP2), HIP peer-to-peer transfers and RDNA3 verification kernels. It includes an adaptive DFlash-2 server and a fixed 15-token baseline.
 
-[Quick start](#quick-start) · [Test the API](#test-the-api) · [More benchmarks](#more-benchmarks) · [Reproduce the comparison](#reproduce-the-comparison)
+[Quick start](#quick-start) · [Test the API](#test-the-api) · [More benchmarks](#more-benchmarks) · [Technical features](#technical-features) · [Reproduce the comparison](#reproduce-the-comparison)
 
 ## 32K results at a glance
 
@@ -139,9 +139,75 @@ Speeds are in tokens/s. The input lengths were 31,744 and 130,048 tokens. Each b
 | Batch / microbatch | 2,048 / 1,024 |
 | GPU core clock | 2,300 MHz cap during tests. The scripts leave clock and power settings unchanged. |
 
-- **[Fixed build](patches/01-tp2-p2p-fixed15.patch)** reuses local copies of mirrored tensors and checks whether both GPUs can access each other before using HIP peer transfers. PCIe topology can affect this path.
-- **[Adaptive build](patches/02-adaptive-rdna3.patch)** starts each request at 15 draft tokens. Every 16 verification rounds it uses acceptance counts and median timing to estimate throughput at 3, 7 and 15 tokens. Including the previous token gives verification widths of 4, 8 and 16. The RDNA3 kernels use WMMA for Q4_K weights and Q8_1 activations.
-- **Observed behavior** on both Korean prose runs was a switch from 15 to 3 after 32 rounds. Both commented C++ runs stayed at 15. Use `AD_TRACE=1 bash serve.sh adaptive` to inspect decisions on your own prompts.
+## Technical features
+
+The [fixed build](patches/01-tp2-p2p-fixed15.patch) contains the TP2 and peer-transfer changes, a 16-column verifier and DFlash-2 graph optimizations. The [adaptive build](patches/02-adaptive-rdna3.patch) adds the length controller and extends verification and draft selection to three widths. The 32K comparison at the top measures the combined effect of that second patch.
+
+### 1. Adaptive DFlash-2
+
+A draft model proposes a sequence of tokens. The target model checks them together and accepts a prefix. A long draft pays off when many consecutive tokens match. If the first few predictions often fail, the server spends time generating and checking tokens that it discards.
+
+The [controller in `common/speculative.cpp`](patches/02-adaptive-rdna3.patch#L1-L104) starts each request at 15 and chooses among **3, 7 and 15** every 16 eligible verification rounds. It sets the length **before** running the draft model, so a three-token round only asks for three proposals.
+
+- **Estimate useful output.** Each round contributes one target token plus the accepted prefix. For a shorter candidate, the controller caps that prefix at the candidate length. For a longer candidate, it estimates extra tokens only when the entire current draft was accepted. That estimate uses a decaying continuation probability because the next token was never tested.
+- **Estimate time.** The timer runs from the start of drafting to the acceptance callback. The controller tracks each width separately. With at least three usable timing samples, it gives the latest window median 75% weight and the previous estimate 25%.
+- **Switch only when the gain covers the cost.** The controller ranks lengths by estimated output tokens per unit time. Switching from 15 to 7 requires a projected gain above 7.5%. Switching down to 3 requires over 5%. Increasing length requires over 8.5% and full acceptance in at least one sixth of the rounds.
+
+In the [two Korean prose runs](bench/results.csv), both requests switched from 15 to 3 after 32 rounds. Total proposals fell from 9,592 to 2,750 (**71.3% fewer**), while accepted proposals fell from 370 to 359. Spending less time on proposals that would be discarded more than offset the extra rounds. Both C++ runs with Korean comments stayed at 15.
+
+The tested policy requires a single sequence, a 16-token model block, maximum draft length 15, minimum length at most 3, `p_min=0` and non-probabilistic drafting. The thresholds were tuned on this system.
+
+### 2. RDNA3 WMMA verification kernels
+
+The target verifies the previous token alongside the draft. This turns draft lengths 3, 7 and 15 into matrix widths **4, 8 and 16**. The [HIP implementation](patches/02-adaptive-rdna3.patch#L105-L295) compiles a separate kernel for each width and uses RDNA3 wave matrix multiply-accumulate (WMMA) instructions with Q4_K weights and Q8_1 activations.
+
+Each workgroup produces a tile of 16 output rows. Eight or sixteen wavefronts share the reduction over the inner dimension. The kernels stage partial sums in local data share (LDS), then accumulate them in the reference order. Shape-specific dispatch uses more waves for small projections and keeps the stock WMMA path for the 8-column, 202,048-row vocabulary projection.
+
+| Proposed tokens | Verification columns | Observed rounds | Median draft-to-accept time |
+|---:|---:|---:|---:|
+| 3 | 4 | 596 | 31.38 ms |
+| 7 | 8 | 16 | 36.37 ms |
+| 15 | 16 | 428 | 39.46 ms |
+
+These are **whole-round timings** across the six adaptive 512-token runs. They include drafting, verification and coordination. The 7-token estimate has just 16 observations. In separate numerical tests, all 1,032,192 FP32 outputs matched the reference kernel bit for bit across two GPUs, nine inner dimensions and both wave counts. End-to-end generation can still diverge.
+
+### 3. TP2 local mirror reuse
+
+The target model spans both GPUs while the draft model runs on GPU 0. The original path could send an entire intermediate-state buffer through host memory, even when GPU 0 already held a complete copy. At the tested batch size, that buffer occupied `2,048 × 5 × 6,656 × 4 bytes = 260 MiB`. A 16-token slice occupied only 2.03 MiB.
+
+The [mirror lookup](patches/01-tp2-p2p-fixed15.patch#L1-L53) borrows an existing read-only copy only for a mirrored leaf tensor with a matching device and layout. [The draft path](patches/01-tp2-p2p-fixed15.patch#L505-L575) uses this for both the intermediate states and the shared output weights. The caller retains ownership and synchronization. Ineligible tensors follow the original path.
+
+In a short transfer trace with a 1,661-token prompt, we counted 54 intermediate-state copies and 44 output copies of at least 1 MiB, including warm-up and prefill. Both counts fell to zero after the two changes. Other TP2 communication still occurs.
+
+### 4. HIP peer-to-peer all-reduce
+
+Both GPUs need the sum of their partial results. The [two-GPU reduction code](patches/01-tp2-p2p-fixed15.patch#L54-L307) checks peer access in both directions and chooses a path by transfer size.
+
+| Transfer path | How the GPUs exchange data |
+|---|---|
+| Large transfers, common during prefill | Each GPU asynchronously copies its contribution into scratch space on the peer. Stream events protect the buffer until the receiving GPU finishes the local add. |
+| Small transfers, common during decode | The reduction kernel writes directly into an uncached buffer on the receiving GPU. Alternating slots and ordered streams allow successive rounds to reuse storage. If allocation fails, the kernel falls back to pinned host memory. |
+
+This split explains why enabling prefill P2P alone had little effect on decode. With 6,656 hidden values and BF16 transfers, a 16-token verification step moves **208 KiB** per contribution, below the default **1 MiB** copy-engine threshold. The small-transfer path handles that case separately. The KV cache stays FP16.
+
+### 5. DFlash-2 candidate selection and graph optimization
+
+[Candidate selection](patches/01-tp2-p2p-fixed15.patch#L407-L504) finds 16 candidates per position across a vocabulary of 202,048 tokens. The first pass splits each row into 99 groups of up to 2,048 entries and keeps 16 IDs per group. The second pass considers at most **1,584 IDs** per row. The [adaptive dispatch](patches/02-adaptive-rdna3.patch#L296-L337) supports 4, 8 and 16 rows. Tests including tied scores matched the CPU reference's set of 16 IDs on all 280 rows.
+
+[The draft graph](patches/01-tp2-p2p-fixed15.patch#L576-L656) also reads interleaved convolution weights through strided views, reuses contiguous candidate slices and broadcasts gate and score tensors where possible. These changes reduce temporary copies in the single-block path. Other shapes retain the general implementation.
+
+### Check which paths are active
+
+Stop any existing server on the same port, then run `AD_TRACE=1 bash serve.sh adaptive`. These log excerpts came from the tested machine.
+
+```text
+HIP peer AllReduce enabled=1
+HIP small peer active=1 min=0 blocks=32
+AD 3/7/15 active period=16
+AD decision after=32 width=15 next=3 changes=1 costs=31500,35200,39100
+```
+
+The first two lines confirm peer access and the small-transfer path. In the decision line, `width` and `next` are draft lengths. The three costs are estimates in microseconds for lengths 3, 7 and 15. A run may stay at 15 throughout. Omit `AD_TRACE` for normal use.
 
 ## Reproduce the comparison
 
@@ -177,5 +243,7 @@ The runner warms up with 3,072 tokens. Warm-up text and request order can differ
 ## Optional service and attribution
 
 For automatic startup, adapt the [systemd unit example](docs/muse-glimmer.service.example) to your user, GPU groups, checkout, model directory and ROCm path. Test the foreground server first.
+
+**Development credit.** According to the project author, **GPT-6.3 Astra High** was used for all project work, from implementation and optimization through benchmarking and documentation.
 
 The patches include portions of [llama.cpp](https://github.com/ggml-org/llama.cpp). See the [upstream MIT license and copyright notice](LICENSE.llama.cpp). Model weights and benchmark source texts are obtained separately.
